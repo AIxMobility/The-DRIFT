@@ -1,10 +1,15 @@
 """Time-to-Collision (TTC) analysis.
 
 TTC is the time until two vehicles would collide if both kept their
-current velocity. It is computed against the preceding vehicle using the
-gap columns published with the DRIFT trajectories: the closing speed is
-the projection of the relative velocity onto the gap vector, and
-``TTC = gap distance / closing speed`` whenever the pair is approaching.
+current velocity. It is computed for each follower ``i`` against its
+preceding vehicle ``j`` (``preceding_id``) as
+``TTC = -|r|^2 / (r . dv)`` with ``r = p_j - p_i`` and ``dv = v_j - v_i``,
+for approaching pairs (``r . dv < 0``) only (manuscript Eq. ttc_vector).
+
+:func:`filter_ttc` applies the manuscript filters in order: track-edge
+(0.5 s of either track), neighbour-link edge (five 29.97 fps frames of
+each contiguous ``preceding_id`` run), distance > 2 m, 0 < TTC <= 10 s,
+and a per-site Tukey 1.5-IQR fence.
 """
 
 from __future__ import annotations
@@ -24,16 +29,27 @@ REQUIRED_COLUMNS = ["prec_dist", "prec_dx", "prec_dy", "prec_dvx", "prec_dvy"]
 class TTCConfig:
     """Tunable parameters for TTC computation and visualization."""
 
-    min_distance_m: float = 2.0   # gaps below this are tracking noise
+    min_distance_m: float = 2.0   # pairs at <= 2 m are tracking noise
     max_ttc_s: float = 10.0       # larger values carry no risk signal
-    grid_size: int = 80           # heatmap resolution (cells per axis)
+    track_edge_s: float = 0.5     # dropped at both ends of either vehicle's track
+    link_edge_s: float = 5 / 29.97  # five frames at 29.97 fps, per preceding_id run
+    tukey_k: float = 1.5          # per-site IQR fence
+    grid_size: int = 100          # heatmap resolution (cells per axis)
+    min_cell_obs: int = 3         # cells with fewer observations are hidden
     image_resolution: Tuple[int, int] = (3840, 2160)  # source video (px)
 
 
-def compute_ttc(df: pd.DataFrame, config: TTCConfig = TTCConfig()) -> pd.DataFrame:
-    """Add ``closing_speed`` and ``ttc`` columns to a trajectory DataFrame.
+# Time comparisons tolerate fitted-clock error (<< one 16.7 ms frame).
+_TIME_EPS = 1e-3
 
-    Rows without a valid approaching preceding vehicle get ``NaN`` TTC.
+
+def compute_ttc(df: pd.DataFrame, config: TTCConfig = TTCConfig()) -> pd.DataFrame:
+    """Add ``closing_speed``, ``ttc_raw`` and ``ttc`` columns.
+
+    ``ttc_raw`` is Definition A for approaching pairs (``NaN`` otherwise);
+    ``ttc`` additionally requires distance > ``min_distance_m`` and
+    ``0 < TTC <= max_ttc_s``. Temporal-boundary and Tukey filters are in
+    :func:`filter_ttc`.
     """
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
@@ -41,38 +57,119 @@ def compute_ttc(df: pd.DataFrame, config: TTCConfig = TTCConfig()) -> pd.DataFra
 
     df = df.copy()
     dist = df["prec_dist"].to_numpy(dtype=float)
+    r_dot_dv = (
+        df["prec_dvx"].to_numpy(dtype=float) * df["prec_dx"].to_numpy(dtype=float)
+        + df["prec_dvy"].to_numpy(dtype=float) * df["prec_dy"].to_numpy(dtype=float)
+    )
     with np.errstate(divide="ignore", invalid="ignore"):
         # Projection of relative velocity onto the gap direction;
         # positive means the follower is closing in.
-        closing = -(
-            df["prec_dvx"].to_numpy(dtype=float) * df["prec_dx"].to_numpy(dtype=float)
-            + df["prec_dvy"].to_numpy(dtype=float) * df["prec_dy"].to_numpy(dtype=float)
-        ) / np.where(dist > 1e-3, dist, np.nan)
-    df["closing_speed"] = closing
-
-    valid = (dist >= config.min_distance_m) & (closing > 0)
-    ttc = np.full(len(df), np.nan)
-    ttc[valid] = dist[valid] / closing[valid]
-    ttc[(ttc < 0) | (ttc > config.max_ttc_s)] = np.nan
-    df["ttc"] = ttc
+        df["closing_speed"] = -r_dot_dv / np.where(dist > 1e-3, dist, np.nan)
+        ttc_raw = np.where(r_dot_dv < 0, -(dist ** 2) / r_dot_dv, np.nan)
+    df["ttc_raw"] = ttc_raw
+    keep = (dist > config.min_distance_m) & (ttc_raw > 0) & (ttc_raw <= config.max_ttc_s)
+    df["ttc"] = np.where(keep, ttc_raw, np.nan)
     return df
 
 
+def tukey_bounds(values: np.ndarray, k: float = 1.5) -> Tuple[float, float]:
+    """Return the Tukey fence ``[Q1 - k IQR, Q3 + k IQR]``."""
+    q1, q3 = np.percentile(values, [25, 75])
+    return float(q1 - k * (q3 - q1)), float(q3 + k * (q3 - q1))
+
+
+def boundary_masks(df: pd.DataFrame, config: TTCConfig = TTCConfig()) -> Tuple[pd.Series, pd.Series]:
+    """Masks (True = keep) for the track-edge and neighbour-link-edge filters.
+
+    Needs ``time_s``, ``frame``, ``track_id``, ``preceding_id`` (and
+    ``source`` when several videos are concatenated).
+    """
+    from .derive import track_keys
+
+    keys = track_keys(df)
+    src = keys[:-1]
+    t = df["time_s"]
+    bounds = df.groupby(keys)["time_s"].agg(["min", "max"])
+    own = df[keys].merge(bounds, left_on=keys, right_index=True, how="left")
+    lead_bounds = bounds.rename_axis(index={"track_id": "preceding_id"})
+    lead = df[[*src, "preceding_id"]].merge(
+        lead_bounds, left_on=[*src, "preceding_id"], right_index=True, how="left"
+    )
+    edge = config.track_edge_s - _TIME_EPS
+    track_ok = (
+        (t - own["min"].to_numpy() >= edge) & (own["max"].to_numpy() - t >= edge)
+        & (t - lead["min"].to_numpy() >= edge) & (lead["max"].to_numpy() - t >= edge)
+    )
+
+    # Contiguous runs of one preceding_id along each follower track.
+    order = df.sort_values([*keys, "frame"]).index
+    s = df.loc[order]
+    pid = s["preceding_id"].fillna(-1)
+    new_track = (s[keys] != s[keys].shift()).any(axis=1)
+    run = (new_track | (pid != pid.shift())).cumsum()
+    rs = s.groupby(run)["time_s"].transform("min")
+    re = s.groupby(run)["time_s"].transform("max")
+    link_edge = config.link_edge_s - _TIME_EPS
+    link_ok = ((s["time_s"] - rs >= link_edge) & (re - s["time_s"] >= link_edge)).reindex(df.index)
+    return track_ok, link_ok
+
+
+def filter_ttc(
+    df: pd.DataFrame, config: TTCConfig = TTCConfig(), tukey: bool = True
+) -> Tuple[pd.DataFrame, Dict[str, float]]:
+    """Apply the manuscript TTC filters in order; return kept rows and counts.
+
+    ``df`` must come from :func:`compute_ttc`. Counts are observations
+    retained after each step. ``tukey=False`` lets callers pool several
+    videos before the per-site fence (see :func:`tukey_bounds`).
+    """
+    track_ok, link_ok = boundary_masks(df, config)
+    steps = [
+        ("pair_observations", df["prec_dist"].notna()),
+        ("after_track_edge", track_ok),
+        ("after_link_edge", link_ok),
+        ("after_distance_gt_2m", df["prec_dist"] > config.min_distance_m),
+        ("approaching", df["ttc_raw"].notna()),
+        ("after_ttc_0_10s", df["ttc"].notna()),
+    ]
+    mask = pd.Series(True, index=df.index)
+    counts: Dict[str, float] = {}
+    for name, step in steps:
+        mask &= step.fillna(False).astype(bool)
+        counts[name] = int(mask.sum())
+    if tukey and mask.any():
+        lo, hi = tukey_bounds(df.loc[mask, "ttc"].to_numpy(), config.tukey_k)
+        mask &= df["ttc"].between(lo, hi)
+        counts.update(tukey_lo=lo, tukey_hi=hi, after_tukey=int(mask.sum()))
+    return df[mask], counts
+
+
 def ttc_statistics(df: pd.DataFrame) -> Dict[str, float]:
-    """Summary statistics of the valid TTC values."""
+    """Summary statistics of the valid TTC values (SI table columns + shares)."""
     ttc = df["ttc"].dropna()
     if ttc.empty:
         return {}
-    return {
+    stats = {
         "count": int(len(ttc)),
         "mean": float(ttc.mean()),
         "std": float(ttc.std()),
         "median": float(ttc.median()),
+        "p5": float(ttc.quantile(0.05)),
+        "q1": float(ttc.quantile(0.25)),
+        "q3": float(ttc.quantile(0.75)),
         "min": float(ttc.min()),
         "max": float(ttc.max()),
+        "pct_under_1p5s": float((ttc < 1.5).mean() * 100),
         "pct_under_2s": float((ttc < 2).mean() * 100),
+        "pct_under_3s": float((ttc < 3).mean() * 100),
         "pct_under_4s": float((ttc < 4).mean() * 100),
     }
+    from .derive import track_keys
+
+    pair_cols = [*track_keys(df), "preceding_id"]
+    if set(pair_cols).issubset(df.columns):
+        stats["unique_pairs"] = int(df.dropna(subset=["ttc"])[pair_cols].drop_duplicates().shape[0])
+    return stats
 
 
 def ttc_heatmap(
@@ -85,7 +182,7 @@ def ttc_heatmap(
     """
     from .map_plots import grid_mean
 
-    return grid_mean(df, "ttc", config.grid_size)
+    return grid_mean(df, "ttc", config.grid_size, config.min_cell_obs)
 
 
 def plot_ttc_heatmap(
@@ -237,7 +334,10 @@ def run(
     label: str = "site",
     background_path: Optional[str] = None,
 ) -> Dict[str, float]:
-    """Load trajectories, compute TTC, and write heatmap/histogram/CSV."""
+    """Load trajectories, compute and filter TTC, write heatmap/histogram/CSV.
+
+    ``input_path`` should hold one site: the Tukey fence is per site.
+    """
     from .derive import prepare
     from .io import load_trajectories
 
@@ -251,9 +351,11 @@ def run(
     # Derives the gap columns from preceding_id for the raw HF release.
     df = prepare(df)
     df = compute_ttc(df, config)
-    stats = ttc_statistics(df)
+    kept, counts = filter_ttc(df, config)
+    summary = ttc_statistics(kept)
+    stats = {**counts, **summary} if summary else {}
 
-    heatmap, counts = ttc_heatmap(df, config)
+    heatmap, counts = ttc_heatmap(kept, config)
     plot_ttc_heatmap(
         heatmap, counts,
         os.path.join(output_dir, f"ttc_heatmap-{label}.png"), config,
@@ -279,11 +381,11 @@ def run(
         config, background_path=background_path,
     )
     plot_ttc_distribution(
-        df, os.path.join(output_dir, f"ttc_distribution_{label}.png"),
+        kept, os.path.join(output_dir, f"ttc_distribution_{label}.png"),
         title=f"TTC distribution — {label}",
     )
-    events = df.dropna(subset=["ttc"])[
-        [c for c in ("track_id", "frame", "center_x", "center_y", "ttc", "prec_dist", "closing_speed") if c in df.columns]
+    events = kept[
+        [c for c in ("source", "track_id", "preceding_id", "frame", "center_x", "center_y", "ttc", "prec_dist", "closing_speed") if c in kept.columns]
     ]
     events.to_csv(os.path.join(output_dir, f"ttc_events_{label}.csv"), index=False)
     return stats

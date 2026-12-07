@@ -1,207 +1,153 @@
-"""Macroscopic flow-density (Q-K) analysis.
+"""Flow-density (Q-K) per lane RoI with Edie's generalized definitions.
 
-Vehicle counts and speeds are aggregated per measurement zone and time
-interval, following Edie's generalized definitions:
+For each lane RoI (zone prefix of the ``lane`` code, e.g. ``'E'`` for E1-E3)
+and each wall-clock interval (default 5 min):
 
-    density = mean vehicles present / (road length x lanes)   [veh/km/lane]
-    flow    = density x space-mean speed                      [veh/h/lane]
+    TTS = sum over retained frame-level pairs in the RoI of dt = 1 / fps   [veh h]
+    TDT = sum over the same pairs of d_t (frame displacement)              [veh km]
+    T   = observed time in the interval = distinct video frames / fps      [h]
+    L   = summed lane length of the RoI's lane polygons                    [lane km]
 
-Zone labels are the leading letter of the ``lane`` column (``'A2'`` is
-lane 2 of zone A). Road lengths per zone come from ``roi_lanes.json``;
-lane counts default to the number of distinct lanes observed per zone.
+    density k = TTS / (T L)   [veh/km/lane]
+    flow    q = TDT / (T L)   [veh/h/lane]
+    speed   v = TDT / TTS = q / k  [km/h]
+
+Frame-level pairs are the manuscript's (``corridor_speed.frame_speeds``):
+consecutive frames only, fps fitted from timestamps, > 200 km/h dropped.
 """
 
 from __future__ import annotations
 
+import glob
 import os
-from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
-from .derive import ensure_speed_kmh
-from .io import zone_from_lane
+from .corridor_speed import load_file_speeds, zone_of
 
 
-@dataclass
-class FlowDensityConfig:
-    """Tunable parameters for Q-K aggregation."""
+def lane_length_px(poly: np.ndarray) -> float:
+    """Centreline length of an elongated lane polygon.
 
-    time_interval_s: int = 5        # aggregation window
-    fps: int = 30                   # video frame rate
-    max_speed_kmh: float = 150.0    # rows above this are tracking errors
-    default_length_km: float = 0.35  # fallback when a zone length is unknown
+    Exact for an L x W rectangle and for constant-width curved strips:
+    perimeter P = 2(L + W) and area A = L W give L = P/4 + sqrt((P/4)^2 - A).
+    """
+    p = np.asarray(poly, float)
+    q = np.roll(p, -1, axis=0)
+    area = 0.5 * abs(np.sum(p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]))
+    quarter = np.hypot(*(q - p).T).sum() / 4.0
+    return float(quarter + np.sqrt(max(quarter ** 2 - area, 0.0)))
 
 
-def compute_flow_density(
-    df: pd.DataFrame,
-    zone_lengths_km: Optional[Dict[str, float]] = None,
-    zone_lane_counts: Optional[Dict[str, int]] = None,
-    config: FlowDensityConfig = FlowDensityConfig(),
+def roi_lane_km(roi_site: Dict, meters_per_pixel: float) -> pd.DataFrame:
+    """Per RoI zone: number of lane polygons and summed lane length (km).
+
+    The intersection box (``crossroad*`` key) is not a lane RoI and is skipped.
+    """
+    rows = [
+        {"zone": zone.upper(), "lane": lane, "length_m": lane_length_px(poly) * meters_per_pixel}
+        for zone, lanes in roi_site.items() if not zone.lower().startswith("cross")
+        for lane, poly in lanes.items()
+    ]
+    lanes = pd.DataFrame(rows)
+    return lanes.groupby("zone").agg(n_lanes=("lane", "size"), lane_km=("length_m", "sum"),
+                                     mean_lane_length_m=("length_m", "mean")).assign(
+        lane_km=lambda d: d["lane_km"] / 1000.0).reset_index()
+
+
+def file_totals(pairs: pd.DataFrame, fps: float, interval_s: float) -> pd.DataFrame:
+    """Per (interval, zone) TTS (veh h) and TDT (veh km) of one file's frame-level pairs."""
+    z = zone_of(pairs["lane"])
+    d = pd.DataFrame({
+        "interval": (pairs["clock_s"].to_numpy() // interval_s).astype(np.int64),
+        "zone": z.to_numpy(), "tdt_km": pairs["d_m"].to_numpy() / 1000.0,
+        "track_id": pairs["track_id"].to_numpy(),
+    })
+    d = d[d["zone"] != ""]
+    g = d.groupby(["interval", "zone"])
+    out = g.agg(n_pairs=("tdt_km", "size"), tdt_km=("tdt_km", "sum"),
+                n_vehicles=("track_id", "nunique")).reset_index()
+    out["tts_h"] = out["n_pairs"] / fps / 3600.0
+    return out
+
+
+def file_coverage(frame_clock_s: np.ndarray, fps: float, interval_s: float) -> pd.Series:
+    """Observed hours per interval: distinct frames in the interval / fps."""
+    iv = (np.asarray(frame_clock_s) // interval_s).astype(np.int64)
+    return pd.Series(iv).value_counts().sort_index() / fps / 3600.0
+
+
+def flow_density(
+    totals: pd.DataFrame,
+    coverage_h: pd.Series,
+    lanes: pd.DataFrame,
+    interval_s: float,
+    min_coverage_frac: float = 0.5,
 ) -> pd.DataFrame:
-    """Aggregate trajectories into per-zone, per-interval flow and density.
-
-    Returns a DataFrame with columns ``time_group, zone,
-    avg_vehicles_per_frame, mean_speed, road_length_km, num_lanes,
-    density, flow``.
-    """
-    df = ensure_speed_kmh(df.copy())
-    df = df[df["speed_kmh"] < config.max_speed_kmh]
-    df["zone"] = df["lane"].map(zone_from_lane)
-    df = df[df["zone"] != ""]
-
-    frames_per_interval = config.fps * config.time_interval_s
-    df["time_group"] = df["frame"] // frames_per_interval
-
-    if zone_lane_counts is None:
-        zone_lane_counts = (
-            df[["zone", "lane"]].dropna().drop_duplicates()
-            .groupby("zone")["lane"].nunique().to_dict()
-        )
-    zone_lengths_km = zone_lengths_km or {}
-
-    # Vehicles present per frame, averaged inside each interval — this is
-    # the time-mean occupancy that Edie's density definition requires.
-    per_frame = (
-        df.groupby(["zone", "frame"])["track_id"].nunique().reset_index(name="n")
-    )
-    per_frame["time_group"] = per_frame["frame"] // frames_per_interval
-    occupancy = (
-        per_frame.groupby(["time_group", "zone"])["n"].mean()
-        .reset_index(name="avg_vehicles_per_frame")
-    )
-    speed = (
-        df.groupby(["time_group", "zone"])["speed_kmh"].mean()
-        .reset_index(name="mean_speed")
-    )
-
-    result = occupancy.merge(speed, on=["time_group", "zone"])
-    result["road_length_km"] = (
-        result["zone"].map(zone_lengths_km).fillna(config.default_length_km)
-    )
-    result["num_lanes"] = result["zone"].map(zone_lane_counts).fillna(1)
-    result["density"] = result["avg_vehicles_per_frame"] / (
-        result["road_length_km"] * result["num_lanes"]
-    )
-    result["flow"] = result["density"] * result["mean_speed"]
-    return result
+    """Combine per-file totals (summed over files) into k, q, v per (interval, zone)."""
+    t = totals.groupby(["interval", "zone"])[["n_pairs", "tdt_km", "tts_h", "n_vehicles"]].sum().reset_index()
+    t["observed_h"] = t["interval"].map(coverage_h)
+    t = t.merge(lanes[["zone", "n_lanes", "lane_km"]], on="zone", how="inner")
+    t = t[t["observed_h"] >= min_coverage_frac * interval_s / 3600.0].copy()
+    t["density_veh_km_lane"] = t["tts_h"] / (t["observed_h"] * t["lane_km"])
+    t["flow_veh_h_lane"] = t["tdt_km"] / (t["observed_h"] * t["lane_km"])
+    t["space_mean_speed_kmh"] = t["tdt_km"] / t["tts_h"]
+    t["interval_start"] = pd.to_timedelta(t["interval"] * interval_s, unit="s")
+    return t.sort_values(["zone", "interval"]).reset_index(drop=True)
 
 
-def capacity_statistics(result: pd.DataFrame, min_points: int = 5) -> pd.DataFrame:
-    """Per-zone capacity (max observed flow) and critical density."""
-    rows = []
-    for zone, zone_data in result.groupby("zone"):
-        if len(zone_data) < min_points:
-            continue
-        at_capacity = zone_data.loc[zone_data["flow"].idxmax()]
-        rows.append(
-            {
-                "zone": zone,
-                "capacity_vph": round(float(at_capacity["flow"]), 1),
-                "critical_density_vpk": round(float(at_capacity["density"]), 1),
-                "speed_at_capacity_kmh": round(float(at_capacity["mean_speed"]), 1),
-                "num_observations": len(zone_data),
-            }
-        )
-    return pd.DataFrame(rows)
+def compute_site(files: List[str], roi_site: Dict, meters_per_pixel: float,
+                 interval_s: float = 300.0, min_coverage_frac: float = 0.5):
+    """Run the whole Q-K computation over one site's CSV files."""
+    totals, cover = [], []
+    for path in files:
+        pairs, info, frame_clock = load_file_speeds(path, meters_per_pixel)
+        totals.append(file_totals(pairs, info["fps"], interval_s))
+        cover.append(file_coverage(frame_clock.to_numpy(), info["fps"], interval_s))
+    coverage_h = pd.concat(cover).groupby(level=0).sum()
+    lanes = roi_lane_km(roi_site, meters_per_pixel)
+    return flow_density(pd.concat(totals), coverage_h, lanes, interval_s, min_coverage_frac), lanes, coverage_h
 
 
-def plot_macro_qk(result: pd.DataFrame, output_path: str,
-                  label: str = "site", time_interval_s: int = 5) -> None:
-    """Site-level macro Q-K diagram in the original ``macro_qk_<site>`` style.
-
-    Zones share the cool "winter" palette, large translucent markers,
-    and a dashed grid — the exact look of the legacy site_QK figures.
-    """
+def plot_flow_density(result: pd.DataFrame, output_base: str, title: str,
+                      interval_s: float, colors: Dict[str, str] | None = None) -> None:
+    """Q-K scatter, one colour + legend entry per lane RoI; saves PNG (300 dpi) and PDF."""
     zones = sorted(result["zone"].unique())
-    if not zones:
-        return
-    palette = plt.get_cmap("winter")
-    zone_colors = {z: palette(i / max(1, len(zones) - 1)) for i, z in enumerate(zones)}
-
-    fig, ax = plt.subplots(figsize=(12, 8))
-    for zone in zones:
-        zone_data = result[result["zone"] == zone]
-        ax.scatter(
-            zone_data["density"], zone_data["flow"],
-            color=zone_colors[zone], alpha=0.5, label=f"Zone {zone}",
-            s=70, edgecolor=zone_colors[zone],
-        )
-    ax.set_xlabel("Density (vehicle/km/lane)", fontsize=16)
-    ax.set_ylabel("Flow (vehicle/h/lane)", fontsize=16)
-    ax.legend(loc="upper right", fontsize=14)
-    ax.grid(True, alpha=1, linestyle="--")
-    ax.set_title(f"Q-K Diagram for Site {label} (Time Interval: {time_interval_s}s)",
-                 fontsize=18)
-    fig.savefig(output_path, dpi=250, bbox_inches="tight")
+    cmap = plt.get_cmap("tab20")
+    colors = colors or {z: cmap(i % 20) for i, z in enumerate(zones)}
+    fig, ax = plt.subplots(figsize=(4.8, 3.0), layout="constrained")  # ~final print width
+    for z in zones:
+        d = result[result["zone"] == z]
+        ax.scatter(d["density_veh_km_lane"], d["flow_veh_h_lane"], s=14, color=colors[z],
+                   edgecolors="white", linewidths=0.4, label=f"RoI {z} ({int(d['n_lanes'].iloc[0])} lanes, n={len(d)})")
+    ax.set_xlabel("Density (veh/km/lane)")
+    ax.set_ylabel("Flow (veh/h/lane)")
+    ax.set_xlim(left=0)
+    ax.set_ylim(bottom=0)
+    ax.set_title(title, fontsize=8)
+    ax.legend(frameon=False, fontsize=6, ncol=1, loc="upper left", bbox_to_anchor=(1.0, 1.0),
+              title=f"Lane RoI ({int(interval_s // 60)}-min intervals)", title_fontsize=6.5)
+    fig.savefig(output_base + ".png", dpi=300)
+    fig.savefig(output_base + ".pdf")
     plt.close(fig)
 
 
-def plot_qk_detailed(result: pd.DataFrame, output_path: str,
-                     label: str = "site") -> None:
-    """Detailed per-zone Q-K figure, points colored by space-mean speed.
-
-    One subplot per zone with a shared speed colorbar — the format of
-    the original ``q-k-plot-<site>`` figures.
-    """
-    zones = sorted(result["zone"].unique())
-    if not zones:
-        return
-    vmax = float(result["mean_speed"].quantile(0.98))
-    fig, axes = plt.subplots(
-        1, len(zones), figsize=(5.2 * len(zones), 4.6),
-        sharex=True, sharey=True, squeeze=False, layout="constrained",
-    )
-    scatter = None
-    for ax, zone in zip(axes[0], zones):
-        zone_data = result[result["zone"] == zone]
-        scatter = ax.scatter(
-            zone_data["density"], zone_data["flow"],
-            c=zone_data["mean_speed"], cmap="RdYlGn", vmin=0, vmax=vmax,
-            s=42, alpha=0.85, edgecolors="white", linewidth=0.4,
-        )
-        ax.set_title(f"Zone {zone} (n={len(zone_data)})")
-        ax.set_xlabel("Density (veh/km/lane)")
-        ax.set_xlim(left=0)
-        ax.set_ylim(bottom=0)
-        ax.grid(alpha=0.3, linestyle="--")
-    axes[0][0].set_ylabel("Flow (veh/h/lane)")
-    colorbar = fig.colorbar(scatter, ax=axes[0], fraction=0.03, pad=0.01)
-    colorbar.set_label("Space-mean speed (km/h)")
-    fig.suptitle(f"Flow-density by zone — Site {label}")
-    fig.savefig(output_path, dpi=220, bbox_inches="tight")
-    plt.close(fig)
-
-
-def run(
-    input_path: str,
-    output_dir: str,
-    road_lengths_json: Optional[str] = None,
-    site_id: Optional[str] = None,
-    config: FlowDensityConfig = FlowDensityConfig(),
-    label: str = "site",
-) -> pd.DataFrame:
-    """Load trajectories and write Q-K figures, data CSV, and capacity CSV."""
-    from .io import load_road_lengths, load_trajectories
+def run(input_dir: str, output_dir: str, roi_json: str, site_id: str,
+        meters_per_pixel: float, interval_s: float = 300.0, label: str | None = None) -> pd.DataFrame:
+    """CLI entry: Q-K per lane RoI of one site; writes CSV, PNG and PDF."""
+    import json
 
     os.makedirs(output_dir, exist_ok=True)
-    df = load_trajectories(
-        input_path,
-        columns=["track_id", "frame", "lane", "center_x", "center_y",
-                 "timestamp", "kf_vx", "kf_vy", "kf_speed", "kf_speed_kmh"],
-    )
-    zone_lengths = (
-        load_road_lengths(road_lengths_json, site_id)
-        if road_lengths_json and site_id else None
-    )
-    result = compute_flow_density(df, zone_lengths, config=config)
-    stats = capacity_statistics(result)
-
-    plot_qk_detailed(result, os.path.join(output_dir, f"q-k-plot-{label}.png"),
-                     label=label)
-    plot_macro_qk(result, os.path.join(output_dir, f"macro_qk_{label}.png"),
-                  label=label, time_interval_s=config.time_interval_s)
-    result.to_csv(os.path.join(output_dir, f"flow_density_data_{label}.csv"), index=False)
-    stats.to_csv(os.path.join(output_dir, f"capacity_stats_{label}.csv"), index=False)
-    return stats
+    with open(roi_json, encoding="utf-8") as f:
+        roi_site = json.load(f)[f"Site {site_id}"]
+    files = sorted(glob.glob(os.path.join(input_dir, "*.csv")))
+    result, lanes, _ = compute_site(files, roi_site, meters_per_pixel, interval_s)
+    label = label or site_id
+    result.to_csv(os.path.join(output_dir, f"flow_density_{label}.csv"), index=False)
+    lanes.to_csv(os.path.join(output_dir, f"roi_lane_lengths_{label}.csv"), index=False)
+    plot_flow_density(result, os.path.join(output_dir, f"fig_flow_density_{label}"),
+                      f"Flow-density by lane RoI, Site {site_id}", interval_s)
+    return result

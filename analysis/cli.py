@@ -1,22 +1,28 @@
 """Command-line interface for the DRIFT trajectory analyses.
 
-Examples (run from the ``analysis/`` directory)::
+Examples (run from the repository root)::
 
-    python -m analysis ttc          --input data/siteH --output-dir out --label H
-    python -m analysis lane-change  --input data/siteH --output-dir out --label H
-    python -m analysis flow-density --input data/siteH --output-dir out --label H \
-        --road-lengths roi_lanes.json --site H
-    python -m analysis time-space   --input data/siteG --output-dir out --label G \
-        --x-col X --y-col Y
+    python -m analysis ttc            --input data/H --output-dir out --label H
+    python -m analysis lane-change    --input data/H --output-dir out --label H
+    python -m analysis corridor-speed --input-root data --output-dir out \
+        --georef final_georeferencing_A_I.json --shift-report corridor_v4_report.txt \
+        --roi data/roi.json
+    python -m analysis flow-density   --input data/I --output-dir out --roi data/roi.json --site I
+    python -m analysis time-space     --input data/G/drone_10.csv data/G/drone_11.csv \
+        --output-dir out --roi data/roi.json --site G --lanes A4 A5 A6 B1 B2 B3
 
-``--input`` accepts a single CSV/Parquet file or a directory of CSVs.
+``--input`` of ttc/lane-change/speed-heatmap accepts a CSV/Parquet file or a
+directory of CSVs. Speeds use the manuscript frame-level definition with the
+frame rate fitted per file from the ``timestamp`` column.
 """
 
 from __future__ import annotations
 
 import argparse
 
-from . import flow_density, lane_change, speed_map, time_space, ttc
+from . import corridor_speed, flow_density, lane_change, speed_map, time_space, ttc
+from .corridor_speed import NOMINAL_MPP
+from .derive import DeriveConfig
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,6 +45,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Aerial reference image (e.g. SiteA_ref_image.jpg) "
                             "drawn behind the map overlay")
 
+    def scale(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--meters-per-pixel", type=float, default=NOMINAL_MPP,
+                       help="Nominal image scale (default 350/3840 m/px)")
+
     p = sub.add_parser("ttc", help="Time-to-collision map field and distribution")
     common(p)
     background(p)
@@ -48,37 +58,45 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("lane-change", help="Lane-change detection and follower impact")
     common(p)
     background(p)
-    p.add_argument("--fps", type=int, default=30, help="Video frame rate")
+    p.add_argument("--fps", type=float, default=29.97,
+                   help="Frame rate, fallback only when timestamps are absent")
 
     p = sub.add_parser("speed-heatmap", help="Mean-speed map field over the site")
     common(p)
     background(p)
+    scale(p)
     p.add_argument("--grid-size", type=int, default=96,
                    help="Heatmap resolution (cells per axis)")
 
-    p = sub.add_parser("flow-density", help="Flow-density (Q-K) diagrams per zone")
-    common(p)
-    p.add_argument("--interval", type=int, default=5,
-                   help="Aggregation interval in seconds")
-    p.add_argument("--fps", type=int, default=30, help="Video frame rate")
-    p.add_argument("--road-lengths", default=None,
-                   help="Path to roi_lanes.json with per-zone road lengths")
-    p.add_argument("--site", default=None,
-                   help="Site key inside the road-lengths file")
+    p = sub.add_parser("corridor-speed",
+                       help="Site speed table, 5-min weighted averages, corridor 10-m speed grid")
+    p.add_argument("--input-root", required=True, help="Directory holding <site>/drone_<n>.csv")
+    p.add_argument("--output-dir", default="outputs")
+    p.add_argument("--georef", required=True, help="final_georeferencing_A_I.json")
+    p.add_argument("--shift-report", required=True,
+                   help="corridor_v4_report.txt with per-site translation refinement")
+    p.add_argument("--roi", required=True, help="roi.json with lane/RoI polygons")
+    p.add_argument("--sites", nargs="+", default=list("ABCDEFGHI"))
+    p.add_argument("--cell-m", type=float, default=10.0, help="Grid cell size (m)")
+    p.add_argument("--min-obs", type=int, default=3, help="Hide cells with fewer observations")
+    scale(p)
 
-    p = sub.add_parser("time-space", help="Time-space diagram colored by speed")
-    common(p)
-    p.add_argument("--fps", type=int, default=30, help="Video frame rate")
-    p.add_argument("--x-col", default="X", help="X position column")
-    p.add_argument("--y-col", default="Y", help="Y position column")
-    p.add_argument("--meters-per-unit", type=float, default=1.0,
-                   help="Scale from position units to meters")
-    p.add_argument("--meters-per-pixel", type=float, default=0.09,
-                   help="Pixel-to-meter scale used when deriving X/Y "
-                        "from center_x/y (raw Hugging Face data)")
-    p.add_argument("--lane", default=None,
-                   help="Restrict to one lane label (e.g. A6) for a "
-                        "per-lane time-space diagram")
+    p = sub.add_parser("flow-density", help="Flow-density (Q-K) per lane RoI, Edie definitions")
+    p.add_argument("--input", required=True, help="Directory of one site's drone_<n>.csv")
+    p.add_argument("--output-dir", default="outputs")
+    p.add_argument("--roi", required=True, help="roi.json with lane/RoI polygons")
+    p.add_argument("--site", required=True, help="Site id (A-I)")
+    p.add_argument("--interval", type=float, default=300.0, help="Aggregation interval (s)")
+    scale(p)
+
+    p = sub.add_parser("time-space", help="Per-lane time-space diagrams coloured by speed")
+    p.add_argument("--input", required=True, nargs="+", help="One or more drone_<n>.csv of one site")
+    p.add_argument("--output-dir", default="outputs")
+    p.add_argument("--roi", required=True, help="roi.json with lane/RoI polygons")
+    p.add_argument("--site", required=True, help="Site id (A-I)")
+    p.add_argument("--lanes", required=True, nargs="+", help="Lane codes, e.g. A4 A5 A6 B1 B2 B3")
+    p.add_argument("--label", default="site")
+    scale(p)
 
     p = sub.add_parser(
         "download",
@@ -114,28 +132,26 @@ def main(argv=None) -> None:
         cells = speed_map.run(
             args.input, args.output_dir,
             speed_map.SpeedMapConfig(grid_size=args.grid_size),
+            derive_config=DeriveConfig(meters_per_pixel=args.meters_per_pixel),
             label=args.label, background_path=args.background,
         )
         print(f"Speed heatmap: {cells} cells with data")
+    elif args.command == "corridor-speed":
+        corridor_speed.apply_style()
+        out = corridor_speed.run(args.input_root, args.output_dir, args.georef, args.shift_report,
+                                 args.roi, args.meters_per_pixel, args.sites,
+                                 cell_m=args.cell_m, min_obs=args.min_obs)
+        print(out["table"].round(2).to_string(index=False))
     elif args.command == "flow-density":
-        stats = flow_density.run(
-            args.input, args.output_dir,
-            road_lengths_json=args.road_lengths, site_id=args.site,
-            config=flow_density.FlowDensityConfig(
-                time_interval_s=args.interval, fps=args.fps),
-            label=args.label,
-        )
-        print(f"Flow-density: capacity stats for {len(stats)} zones")
+        corridor_speed.apply_style()
+        result = flow_density.run(args.input, args.output_dir, args.roi, args.site,
+                                  args.meters_per_pixel, args.interval)
+        print(f"Flow-density: {len(result)} interval x RoI points")
     elif args.command == "time-space":
-        inc, dec = time_space.run(
-            args.input, args.output_dir,
-            time_space.TimeSpaceConfig(fps=args.fps),
-            x_col=args.x_col, y_col=args.y_col,
-            meters_per_unit=args.meters_per_unit,
-            meters_per_pixel=args.meters_per_pixel, label=args.label,
-            lane=args.lane,
-        )
-        print(f"Time-space: {inc} increasing / {dec} decreasing tracks")
+        corridor_speed.apply_style()
+        out = time_space.run(args.input, args.output_dir, args.roi, args.site, args.lanes,
+                             args.meters_per_pixel, label=args.label)
+        print(f"Time-space: {out.groupby(['source', 'track_id']).ngroups} track segments")
     elif args.command == "download":
         from .io import download_site
 

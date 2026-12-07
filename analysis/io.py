@@ -62,6 +62,10 @@ def load_trajectories(
         else:
             frames.append(pd.read_csv(file_path))
 
+    if len(frames) > 1:
+        # track_id values repeat across the videos of one site; keep the file in the key.
+        for file_path, frame in zip(files, frames):
+            frame["source"] = os.path.splitext(os.path.basename(file_path))[0]
     return pd.concat(frames, ignore_index=True)
 
 
