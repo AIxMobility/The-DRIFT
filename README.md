@@ -9,7 +9,7 @@
 
 Version 2 contains 160 trajectory CSV files (one per video, in folders `A` … `I`) with 47,815,000 rows and 81,699 site-level tracks, a table of site image scales (`scales.csv`), cross-site vehicle identities and clock offsets (`linked_ids/`), and lane polygons (`roi/`); about 27 GB in total. 13,063 vehicle identities link 47,933 tracks across sites, and 109 vehicles were observed at all nine sites.
 
-Every version 1 column (pixel coordinates) is kept unchanged; version 2 appends corridor coordinates in meters, WGS84 coordinates, box sizes in meters, a corrected vehicle length, and lane and leader–follower assignments from registered positions. Column definitions, file contents, site scales, and positional accuracy are documented in the [dataset card](https://huggingface.co/datasets/Hj-Lee/The-DRIFT).
+Every version 1 column (pixel coordinates) is kept unchanged; version 2 appends corridor coordinates in meters, WGS84 coordinates, box sizes in meters, a corrected vehicle length, lane and leader–follower assignments from registered positions, and a cross-site vehicle identity (`vehicle_id`). Column definitions, file contents, site scales, and positional accuracy are documented in the [dataset card](https://huggingface.co/datasets/Hj-Lee/The-DRIFT).
 
 ## Getting and using the data
 
@@ -28,10 +28,8 @@ off = pd.read_csv(f"{root}/linked_ids/clock_offsets_file.csv")
 o = off.query("site == 'B' and file == 'drone_1'").clock_offset_s.item()
 df["t_s"] = pd.to_timedelta(df.timestamp).dt.total_seconds() + o
 
-# Cross-site vehicle identity (NaN for tracks seen at this site only)
+# Cross-site vehicle identity: the vehicle_id column (NaN for tracks seen at this site only)
 lt = pd.read_csv(f"{root}/linked_ids/linked_tracks.csv")
-ids = lt.query("site == 'B' and file == 'drone_1'")[["track_id", "vehicle_id"]]
-df = df.merge(ids, on="track_id", how="left")
 
 # Speed over 0.5 s from the corridor coordinates (meters)
 def speed_kmh(g, dt=0.5):
@@ -50,9 +48,9 @@ vid = df.vehicle_id.dropna().iloc[0]
 print(lt[lt.vehicle_id == vid][["site", "file", "track_id"]])
 ```
 
-- **Common clock.** `timestamp` (`HH:MM:SS.mmm`) is the onboard clock of each drone and is not corrected. To compare sites, add `clock_offset_s` of the video file from `linked_ids/clock_offsets_file.csv`. Corrected times are comparable only within one flight (sessions `S1_0732`, `S2_0811`, `S3_0855`). Use timestamps, not frame indices, for time intervals: the third flight at Site B is at 59.94 fps.
+- **Common clock.** `timestamp` (`HH:MM:SS.mmm`) is the onboard clock of each drone and is not corrected. To compare sites, add `clock_offset_s` of the video file from `linked_ids/clock_offsets_file.csv`. Corrected times are comparable only within one flight (sessions `S1_0732`, `S2_0811`, `S3_0855`). Use timestamps, not frame indices, for time intervals: six third-flight videos at Site B (`B/drone_13`–`B/drone_16`, `B/drone_19`, `B/drone_20`) are at 59.94 fps.
 - **Metric coordinates.** `east_m`, `north_m` are meters east and north of 127.355°E, 36.363°N; `lon`, `lat` are WGS84. Metric distances equal pixel distances multiplied by the site scale in `scales.csv`. The coordinates are referenced to the NGII national aerial orthophoto and are suitable for mapping and combining sites, not as surveyed positions.
-- **Cross-site identities.** Join site, file, and `track_id` with `linked_ids/linked_tracks.csv` to get `vehicle_id`. In `linked_ids/*.csv` and `scales.csv` the site is `A` … `I` and the file is e.g. `drone_1`; in the trajectory files `site` is `Site A` … `Site I`. Track IDs are unique only within one video file, and vehicles seen at a single site are not in the identity tables.
+- **Cross-site identities.** Rows with the same `vehicle_id` belong to the same vehicle in every site file; `track_id` is numbered separately in each video file and is unique only within it. `vehicle_id` is empty for vehicles seen at a single site. `linked_ids/linked_tracks.csv` lists the same assignment, one row per track. In `linked_ids/*.csv` and `scales.csv` the site is `A` … `I` and the file is e.g. `drone_1`; in the trajectory files `site` is `Site A` … `Site I`.
 - **Lanes and leaders.** Use `lane_v2`, `preceding_id_v2`, and `following_id_v2`, which come from registered positions. Leaders and followers are not assigned in intersection ROIs.
 - **Speeds.** At 29.97 fps and about 0.09 m per pixel, one pixel of frame-to-frame jitter is about 10 km/h; difference or smooth positions over about 0.5 s, as in the example.
 - **Re-registered videos.** In seven first-flight videos (`F/drone_1`–`F/drone_5`, `G/drone_4`, `G/drone_5`), the version 1 pixel fields are in video-frame coordinates and do not match `roi/roi.json`; the version 2 columns use registered positions (`coord_source = reregistered_to_reference_frame`).
