@@ -63,7 +63,7 @@ print(lt[lt.vehicle_id == vid][["site", "file", "track_id"]])
 | Path | Content |
 |---|---|
 | `preprocessing/` | Trajectory-building pipeline. Video stabilization to a site reference frame (`stabilization.sh`, `stabilization.py`, `stabilize_video.py`, `stabilo.py`, `stabilo_utils.py`, `script_utils.py`, `default.yaml`; adapted from [Stabilo](https://github.com/rfonod/stabilo), MIT License); oriented-box detection and tracking (`detect_and_track.py`), JSON-to-CSV conversion (`json_to_csv.py`), and lane assignment from lane polygons (`lane.py`, `roi.json`), run together by `extraction.sh` / `extraction.py`; zone-by-zone alignment of the Site F and G videos (`geoalign_roi.json`, `geoalign_transformation.ipynb`). See `preprocessing/README.md`. |
-| `model/` | YOLO11 oriented-bounding-box detector weights (`YOLO11OBBm.pt`), training script (`train.py`), dataset configs (`data.yaml`, `drone_data.yaml`; classes bus, car, truck), and sample train/valid/test images with labels. |
+| `model/` | YOLO11s oriented-bounding-box detector weights (`YOLO11OBBm.pt`, a YOLO11s-OBB model), training script (`train.py`), dataset configs (`data.yaml`, `drone_data.yaml`; classes bus, car, truck), and sample train/valid/test images with labels. |
 | `analysis/` | Standalone traffic analyses of the published trajectories: time-to-collision, lane change, flow-density (Q-K), speed heatmap, time-space diagram, and corridor speed profile. See `analysis/README.md`. |
 | `tests/` | Tests of the analysis rules (`test_analysis_rules.py`) and frame-level speed computation (`test_corridor_speed.py`). |
 | `utils/` | Helper scripts: JSON-to-CSV conversion (`convert.py`) and frame extraction from video (`video_to_frame.py`). |
