@@ -7,7 +7,7 @@
 
 ## Data
 
-Version 2 contains 160 trajectory CSV files (one per video, in folders `A` … `I`) with 47,815,000 rows and 81,699 site-level tracks, a table of site image scales (`scales.csv`), cross-site vehicle identities and clock offsets (`linked_ids/`), lane polygons (`roi/`), and the linked vehicles as corridor trajectories on a 0.5-s grid with overlapping views merged (`corridor/corridor_trajectories.csv`, 2,026,119 rows); about 27 GB in total. 13,063 vehicle identities link 47,933 tracks across sites, and 109 vehicles were observed at all nine sites.
+Version 2 contains 160 trajectory CSV files (one per video, in folders `A` … `I`) with 47,815,000 rows and 81,699 site-level tracks, a table of site image scales (`scales.csv`), cross-site vehicle identities and clock offsets (`linked_ids/`), lane polygons (`roi/`), and the linked vehicles as corridor trajectories on a 0.5-s grid with overlapping views merged (`corridor/corridor_trajectories.csv`, 2,026,119 rows); about 29 GB in total. 13,063 vehicle identities link 47,933 tracks across sites, and 109 vehicles were observed at all nine sites.
 
 Every version 1 column (pixel coordinates) is kept unchanged; version 2 appends corridor coordinates in meters, WGS84 coordinates, box sizes in meters, a corrected vehicle length, lane and leader–follower assignments from registered positions, a cross-site vehicle identity (`vehicle_id`), and the recording time on the common clock of the flight (`timestamp_common`). Column definitions, file contents, site scales, and positional accuracy are documented in the [dataset card](https://huggingface.co/datasets/Hj-Lee/The-DRIFT).
 
