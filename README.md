@@ -9,7 +9,7 @@
 
 Version 2 contains 160 trajectory CSV files (one per video, in folders `A` … `I`) with 47,815,000 rows and 81,699 site-level tracks, a table of site image scales (`scales.csv`), cross-site vehicle identities and clock offsets (`linked_ids/`), and lane polygons (`roi/`); about 27 GB in total. 13,063 vehicle identities link 47,933 tracks across sites, and 109 vehicles were observed at all nine sites.
 
-Every version 1 column (pixel coordinates) is kept unchanged; version 2 appends corridor coordinates in meters, WGS84 coordinates, box sizes in meters, a corrected vehicle length, lane and leader–follower assignments from registered positions, and a cross-site vehicle identity (`vehicle_id`). Column definitions, file contents, site scales, and positional accuracy are documented in the [dataset card](https://huggingface.co/datasets/Hj-Lee/The-DRIFT).
+Every version 1 column (pixel coordinates) is kept unchanged; version 2 appends corridor coordinates in meters, WGS84 coordinates, box sizes in meters, a corrected vehicle length, lane and leader–follower assignments from registered positions, a cross-site vehicle identity (`vehicle_id`), and the recording time on the common clock of the flight (`timestamp_common`). Column definitions, file contents, site scales, and positional accuracy are documented in the [dataset card](https://huggingface.co/datasets/Hj-Lee/The-DRIFT).
 
 ## Getting and using the data
 
@@ -23,10 +23,8 @@ root = snapshot_download("Hj-Lee/The-DRIFT", repo_type="dataset",
 
 df = pd.read_csv(f"{root}/B/drone_1.csv")          # one video of Site B
 
-# Common clock of the flight: timestamp + clock offset of the video file
-off = pd.read_csv(f"{root}/linked_ids/clock_offsets_file.csv")
-o = off.query("site == 'B' and file == 'drone_1'").clock_offset_s.item()
-df["t_s"] = pd.to_timedelta(df.timestamp).dt.total_seconds() + o
+# Common clock of the flight (timestamp + clock offset of the video file), in seconds
+df["t_s"] = pd.to_timedelta(df.timestamp_common).dt.total_seconds()
 
 # Cross-site vehicle identity: the vehicle_id column (NaN for tracks seen at this site only)
 lt = pd.read_csv(f"{root}/linked_ids/linked_tracks.csv")
@@ -48,7 +46,7 @@ vid = df.vehicle_id.dropna().iloc[0]
 print(lt[lt.vehicle_id == vid][["site", "file", "track_id"]])
 ```
 
-- **Common clock.** `timestamp` (`HH:MM:SS.mmm`) is the onboard clock of each drone and is not corrected. To compare sites, add `clock_offset_s` of the video file from `linked_ids/clock_offsets_file.csv`. Corrected times are comparable only within one flight (sessions `S1_0732`, `S2_0811`, `S3_0855`). Use timestamps, not frame indices, for time intervals: six third-flight videos at Site B (`B/drone_13`–`B/drone_16`, `B/drone_19`, `B/drone_20`) are at 59.94 fps.
+- **Common clock.** `timestamp` (`HH:MM:SS.mmm`) is the onboard clock of each drone; the drone clocks differ by up to several seconds. `timestamp_common` adds the clock offset of the video file (also listed in `linked_ids/clock_offsets_file.csv`) and is the column to use when comparing sites. Common times are comparable only within one flight (sessions `S1_0732`, `S2_0811`, `S3_0855`). Use timestamps, not frame indices, for time intervals: six third-flight videos at Site B (`B/drone_13`–`B/drone_16`, `B/drone_19`, `B/drone_20`) are at 59.94 fps.
 - **Metric coordinates.** `east_m`, `north_m` are meters east and north of 127.355°E, 36.363°N; `lon`, `lat` are WGS84. Metric distances equal pixel distances multiplied by the site scale in `scales.csv`. The coordinates are referenced to the NGII national aerial orthophoto and are suitable for mapping and combining sites, not as surveyed positions.
 - **Cross-site identities.** Rows with the same `vehicle_id` belong to the same vehicle in every site file; `track_id` is numbered separately in each video file and is unique only within it. `vehicle_id` is empty for vehicles seen at a single site. `linked_ids/linked_tracks.csv` lists the same assignment, one row per track. In `linked_ids/*.csv` and `scales.csv` the site is `A` … `I` and the file is e.g. `drone_1`; in the trajectory files `site` is `Site A` … `Site I`.
 - **Lanes and leaders.** Use `lane_v2`, `preceding_id_v2`, and `following_id_v2`, which come from registered positions. Leaders and followers are not assigned in intersection ROIs.
