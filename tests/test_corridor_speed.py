@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 
 from analysis.corridor_speed import NOMINAL_MPP, fit_fps, frame_speeds
+from analysis.derive import add_kinematics
+from analysis.io import SITE_MPP, to_reference_frame
 
 
 def _track(fps, speed_ms=20.0, n=60):
@@ -38,3 +40,25 @@ def test_200_kmh_cut_and_frame_gaps():
     assert counts["over_max_dropped"] == 2  # into and out of the jump
     assert counts["gap_pairs_dropped"] == 1
     assert 46 not in set(out["frame"]) and 30 not in set(out["frame"])
+
+
+def test_reregistered_rows_move_to_reference_frame():
+    # F/drone_1, track 897, frame 2324 of DRIFT v2: the registration homography maps the
+    # video-frame centre (1587.70, 1103.96) to (1596.6, 1103.0); lane_v2 corrects E5 -> E4.
+    df = pd.DataFrame({
+        "site": ["Site F", "Site F"],
+        "coord_source": ["reregistered_to_reference_frame", "reference_frame"],
+        "center_x": [1587.698, 100.0], "center_y": [1103.960, 200.0],
+        "east_m": [-146.757, 0.0], "north_m": [-284.78, 0.0],
+        "lane": ["E5", "A1"], "lane_v2": ["E4", "A1"],
+    })
+    out = to_reference_frame(df)
+    assert np.hypot(out["center_x"][0] - 1596.6, out["center_y"][0] - 1103.0) < 2.0
+    assert (out["center_x"][1], out["center_y"][1]) == (100.0, 200.0)
+    assert list(out["lane"]) == ["E4", "A1"]
+
+
+def test_default_scale_is_site_scale():
+    df = _track(29.97).assign(site="Site I")
+    out = add_kinematics(df)
+    np.testing.assert_allclose(out["X"], df["center_x"] * SITE_MPP["I"])

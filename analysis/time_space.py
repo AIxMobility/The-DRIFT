@@ -20,6 +20,7 @@ import pandas as pd
 from matplotlib.collections import LineCollection
 
 from .corridor_speed import load_file_speeds
+from .io import SITE_MPP
 
 
 def lane_axis(poly_px: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -99,8 +100,12 @@ def plot_panels(panels: List[Tuple[str, pd.DataFrame]], t0: float, output_base: 
 
 
 def run(files: Sequence[str], output_dir: str, roi_json: str, site_id: str,
-        lanes: Sequence[str], meters_per_pixel: float, label: str = "site") -> pd.DataFrame:
-    """CLI entry: per-lane time-space panels for ``lanes`` (e.g. A4 A5 A6 B1 B2 B3)."""
+        lanes: Sequence[str], meters_per_pixel: float | None = None,
+        label: str = "site") -> pd.DataFrame:
+    """CLI entry: per-lane time-space panels for ``lanes`` (e.g. A4 A5 A6 B1 B2 B3).
+
+    ``meters_per_pixel`` defaults to the site scale."""
+    meters_per_pixel = meters_per_pixel or SITE_MPP[site_id]
     os.makedirs(output_dir, exist_ok=True)
     with open(roi_json, encoding="utf-8") as f:
         roi = json.load(f)[f"Site {site_id}"]

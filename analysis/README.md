@@ -37,10 +37,13 @@ preceding-vehicle gaps — is derived automatically by
 `analysis.derive` when missing, so both the raw release and
 internally processed exports (with `kf_*` columns) work unchanged.
 
-> **Calibration note.** Derived speeds and flows scale linearly with the
-> pixel-to-meter factor (`--meters-per-pixel`, default 0.09). Set it per
-> site from a known road length before quoting absolute values;
-> TTC and lane-change detection are scale-invariant.
+> **Image scale.** Derived speeds, flows, and distances use the site scale
+> of DRIFT v2 (`scales.csv`, 0.0900–0.0911 m/px at Sites A–H and
+> 0.1048 m/px at Site I) unless `--meters-per-pixel` is given; TTC and
+> lane-change detection are scale-invariant. In the seven re-registered
+> videos (`F/drone_1`–`F/drone_5`, `G/drone_4`, `G/drone_5`), whose version 1
+> pixel fields are in video-frame coordinates, positions are taken from the
+> v2 registered coordinates (`east_m`, `north_m`) and lanes from `lane_v2`.
 
 ## Input format
 

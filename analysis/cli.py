@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 
 from . import corridor_speed, flow_density, lane_change, speed_map, time_space, ttc
-from .corridor_speed import NOMINAL_MPP
 from .derive import DeriveConfig
 
 
@@ -46,8 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
                             "drawn behind the map overlay")
 
     def scale(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--meters-per-pixel", type=float, default=NOMINAL_MPP,
-                       help="Nominal image scale (default 350/3840 m/px)")
+        p.add_argument("--meters-per-pixel", type=float, default=None,
+                       help="Image scale (m/px); default: the site scale of DRIFT v2 scales.csv")
 
     p = sub.add_parser("ttc", help="Time-to-collision map field and distribution")
     common(p)

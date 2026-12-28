@@ -13,7 +13,7 @@ the gap to the preceding vehicle. This module derives all of them:
                   fitted against ``frame`` per video so ms rounding is
                   removed and the native rate (29.97 or 59.94 fps) is kept
                   (falls back to ``frame / fps``)
-- ``X``, ``Y``    metric positions (``center_x/y`` x meters-per-pixel)
+- ``X``, ``Y``    metric positions (``center_x/y`` x the site scale)
 - ``vx``, ``vy``  smoothed finite-difference velocities (m/s)
 - ``speed_kmh``   speed magnitude
 - ``prec_*``      distance / relative-velocity components to the
@@ -30,12 +30,15 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from .corridor_speed import NOMINAL_MPP
+from .io import site_mpp
+
 
 @dataclass
 class DeriveConfig:
     """Parameters for deriving kinematics from raw detections."""
 
-    meters_per_pixel: float = 350.0 / 3840.0  # 0.0911458 m/px: ~350 m ground span over 3840 px
+    meters_per_pixel: float | None = None  # None: site scale from the ``site`` column
     fps: float = 29.97                        # used only when timestamps are absent
     smooth_window_s: float = 0.5              # centred rolling-mean window (seconds)
 
@@ -127,8 +130,11 @@ def add_kinematics(
     if "time_s" not in df.columns:
         df["time_s"] = parse_time_seconds(df, config.fps)
     if "X" not in df.columns or "Y" not in df.columns:
-        df["X"] = df["center_x"] * config.meters_per_pixel
-        df["Y"] = df["center_y"] * config.meters_per_pixel
+        mpp = config.meters_per_pixel
+        if mpp is None:
+            mpp = site_mpp(df["site"]) if "site" in df.columns else NOMINAL_MPP
+        df["X"] = df["center_x"] * mpp
+        df["Y"] = df["center_y"] * mpp
 
     if "vx" not in df.columns or "vy" not in df.columns:
         keys = track_keys(df)

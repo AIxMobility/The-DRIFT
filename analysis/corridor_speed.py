@@ -26,6 +26,8 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .io import SITE_MPP, V2_COLUMNS, to_reference_frame
+
 NOMINAL_MPP = 350.0 / 3840.0  # ~350 m ground extent over the 3840-px frame width
 MAX_SPEED_KMH = 200.0
 RAW_COLUMNS = ["track_id", "frame", "center_x", "center_y", "lane", "timestamp"]
@@ -95,7 +97,10 @@ def load_file_speeds(path: str, meters_per_pixel: float) -> Tuple[pd.DataFrame, 
     (removes the 1-ms rounding of the stored timestamps). Also returns the fitted
     clock time of every distinct frame present in the file.
     """
-    df = pd.read_csv(path, usecols=RAW_COLUMNS, engine="pyarrow")
+    available = pd.read_csv(path, nrows=0).columns
+    df = pd.read_csv(path, usecols=[c for c in RAW_COLUMNS + V2_COLUMNS if c in available],
+                     engine="pyarrow")
+    df = to_reference_frame(df).drop(columns=[c for c in V2_COLUMNS if c in df.columns])
     per_frame = pd.Series(clock_seconds(df["timestamp"]), index=df["frame"]).groupby(level=0).first()
     df = df.drop(columns="timestamp")
     fps, t0 = fit_fps(per_frame.index.to_numpy(), per_frame.to_numpy())
@@ -235,7 +240,7 @@ def site_files(input_root: str, site: str) -> List[str]:
 
 
 def run(input_root: str, output_dir: str, georef_json: str, shift_report: str, roi_json: str,
-        meters_per_pixel: float, sites: Sequence[str] = tuple("ABCDEFGHI"),
+        meters_per_pixel: float | None = None, sites: Sequence[str] = tuple("ABCDEFGHI"),
         interval_s: float = 300.0, cell_m: float = 10.0, min_obs: int = 3,
         speed_dir: str | None = None, exclude: Sequence[str] = ()) -> Dict:
     """Site speed table + interval-weighted averages + corridor grid, one pass over all files.
@@ -256,7 +261,7 @@ def run(input_root: str, output_dir: str, georef_json: str, shift_report: str, r
             name = os.path.basename(path)[:-4]
             if f"{site}/{name}" in exclude:
                 continue
-            pairs, info, _ = load_file_speeds(path, meters_per_pixel)
+            pairs, info, _ = load_file_speeds(path, meters_per_pixel or SITE_MPP[site])
             file_rows.append(dict(info, site=site, file=name))
             parts.append(pairs["speed_kmh"].to_numpy(np.float32))
             means.append(file_interval_means(pairs, interval_s).assign(site=site, file=name))

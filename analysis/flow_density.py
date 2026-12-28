@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 from .corridor_speed import load_file_speeds, zone_of
+from .io import SITE_MPP
 
 
 def lane_length_px(poly: np.ndarray) -> float:
@@ -136,10 +137,14 @@ def plot_flow_density(result: pd.DataFrame, output_base: str, title: str,
 
 
 def run(input_dir: str, output_dir: str, roi_json: str, site_id: str,
-        meters_per_pixel: float, interval_s: float = 300.0, label: str | None = None) -> pd.DataFrame:
-    """CLI entry: Q-K per lane RoI of one site; writes CSV, PNG and PDF."""
+        meters_per_pixel: float | None = None, interval_s: float = 300.0,
+        label: str | None = None) -> pd.DataFrame:
+    """CLI entry: Q-K per lane RoI of one site; writes CSV, PNG and PDF.
+
+    ``meters_per_pixel`` defaults to the site scale."""
     import json
 
+    meters_per_pixel = meters_per_pixel or SITE_MPP[site_id]
     os.makedirs(output_dir, exist_ok=True)
     with open(roi_json, encoding="utf-8") as f:
         roi_site = json.load(f)[f"Site {site_id}"]

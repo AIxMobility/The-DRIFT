@@ -21,7 +21,53 @@ import json
 import os
 from typing import Dict, List, Optional
 
+import numpy as np
 import pandas as pd
+
+# Site image scales (m/px) from ``scales.csv`` of DRIFT v2.
+SITE_MPP = {"A": 0.09103, "B": 0.090356, "C": 0.090706, "D": 0.090522, "E": 0.090364,
+            "F": 0.08998, "G": 0.090248, "H": 0.091127, "I": 0.104757}
+# (east_m, north_m, 1) -> site reference-frame pixel: inverse of the v2 pixel-to-corridor
+# map of each site, fitted to the v2 tables (residual < 0.01 px).
+EN_TO_REF_PX = {
+    "A": ((-8.373950757, -7.110202916, 14831.5096), (-7.110203591, 8.373950123, 4939.5488)),
+    "B": ((-9.561856500, -5.572855049, 12356.2356), (-5.572856239, 9.561855517, 2916.6416)),
+    "C": ((-9.357199759, -5.829786195, 8848.7894), (-5.829785465, 9.357192707, 3137.7183)),
+    "D": ((-9.137603341, -6.208155266, 5255.3189), (-6.208155129, 9.137605514, 3543.3268)),
+    "E": ((-10.074456769, -4.579229959, 2041.7976), (-4.579230149, 10.074456724, 3463.2843)),
+    "F": ((-11.016879144, -1.462443331, -436.2838), (-1.462442733, 11.016878573, 4026.0368)),
+    "G": ((-10.769331336, 2.607987881, -2478.4522), (2.607990565, 10.769330746, 5115.6289)),
+    "H": ((-10.076884444, 4.345069190, -5604.2210), (4.345068622, 10.076884079, 5830.2787)),
+    "I": ((-8.720530699, 3.882786167, -5770.0880), (3.882785584, 8.720530321, 5496.7407)),
+}
+# Extra v2 columns read alongside any requested subset (skipped when absent).
+V2_COLUMNS = ["site", "east_m", "north_m", "coord_source", "lane_v2"]
+
+
+def site_mpp(site: pd.Series) -> np.ndarray:
+    """Site scale (m/px) for ``site`` values such as ``'Site F'``."""
+    return site.astype(str).str[-1].map(SITE_MPP).to_numpy(float)
+
+
+def to_reference_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Put DRIFT v2 rows on the site reference frame (in place).
+
+    In the seven re-registered videos (``coord_source``) the version 1 pixel
+    fields are in video-frame coordinates: their ``center_x/y`` are replaced by
+    the registered position from ``east_m/north_m``, and ``lane`` by
+    ``lane_v2`` (identical to ``lane`` in all other videos). Version 1 tables
+    are returned unchanged.
+    """
+    if {"coord_source", "center_x", "center_y"}.issubset(df.columns):
+        rereg = (df["coord_source"] == "reregistered_to_reference_frame").to_numpy()
+        for site in pd.unique(df.loc[rereg, "site"]):
+            sel = rereg & (df["site"] == site).to_numpy()
+            m = np.asarray(EN_TO_REF_PX[str(site)[-1]])
+            en = df.loc[sel, ["east_m", "north_m"]].to_numpy(float)
+            df.loc[sel, ["center_x", "center_y"]] = en @ m[:, :2].T + m[:, 2]
+    if {"lane", "lane_v2"}.issubset(df.columns):
+        df["lane"] = df["lane_v2"]
+    return df
 
 
 def load_trajectories(
@@ -53,14 +99,20 @@ def load_trajectories(
     frames: List[pd.DataFrame] = []
     for file_path in files:
         if file_path.endswith(".parquet"):
-            frames.append(pd.read_parquet(file_path, columns=columns))
+            cols = None
+            if columns:
+                import pyarrow.parquet as pq
+
+                names = pq.read_schema(file_path).names
+                cols = [c for c in dict.fromkeys([*columns, *V2_COLUMNS]) if c in names]
+            frames.append(to_reference_frame(pd.read_parquet(file_path, columns=cols)))
             continue
         if columns:
             available = pd.read_csv(file_path, nrows=0).columns
-            usecols = [c for c in columns if c in available]
-            frames.append(pd.read_csv(file_path, usecols=usecols))
+            usecols = [c for c in dict.fromkeys([*columns, *V2_COLUMNS]) if c in available]
+            frames.append(to_reference_frame(pd.read_csv(file_path, usecols=usecols)))
         else:
-            frames.append(pd.read_csv(file_path))
+            frames.append(to_reference_frame(pd.read_csv(file_path)))
 
     if len(frames) > 1:
         # track_id values repeat across the videos of one site; keep the file in the key.
